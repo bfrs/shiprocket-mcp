@@ -15,8 +15,10 @@ import {
   markConsented,
   consumePendingAuth,
   deletePendingAuth,
+  recordFailedLogin,
 } from "./store";
 import { verifyS256, redirectUriMatches } from "./pkce";
+import { fetchClientMetadata, type ClientMetadata } from "./cimd";
 import { ALL_SCOPES, formatScope, parseScope } from "./scopes";
 import { consentPage, errorPage, loginPage } from "./pages";
 import { connectionsBySessionId, closeSessionsForAccessToken } from "@/mcp/connections";
@@ -99,36 +101,14 @@ oauthRouter.post(["/oauth/register", "/register"], async (req, res) => {
 });
 
 // ─── Client resolution: DCR record or CIMD document ──────────────────────────
-interface ResolvedClient {
-  redirectUris: string[];
-  /** What the seller sees on the consent page. */
-  name: string;
-}
-
-async function resolveClient(clientId: string): Promise<ResolvedClient | null> {
+async function resolveClient(clientId: string): Promise<ClientMetadata | null> {
   const registered = await getClient(clientId);
   if (registered) {
     return { redirectUris: registered.redirectUris, name: registered.clientName ?? "An unnamed application" };
   }
-
-  // CIMD: client_id is an HTTPS URL — fetch and trust the metadata document
-  try {
-    const url = new URL(clientId);
-    if (url.protocol !== "https:") return null;
-
-    const { data } = await axios.get<{ redirect_uris?: string[]; client_name?: string }>(clientId, {
-      headers: { Accept: "application/json" },
-      timeout: 5000,
-    });
-
-    if (!Array.isArray(data.redirect_uris)) return null;
-    return {
-      redirectUris: data.redirect_uris,
-      name: typeof data.client_name === "string" && data.client_name.trim() ? data.client_name.trim().slice(0, 100) : url.host,
-    };
-  } catch {
-    return null;
-  }
+  // CIMD: client_id is an HTTPS URL. fetchClientMetadata keeps the fetch on
+  // the public internet (no internal hosts, no redirects).
+  return fetchClientMetadata(clientId);
 }
 
 /** RFC 6749 §4.1.2.1 error return — only ever called with an already-validated redirect_uri. */
@@ -243,6 +223,11 @@ oauthRouter.post(["/oauth/authorize", "/authorize"], async (req, res) => {
     );
     shiprocketToken = data.token as string;
   } catch {
+    // A txn allows a few attempts, not unlimited guesses for its whole TTL.
+    if (!(await recordFailedLogin(txn))) {
+      res.status(400).send(errorPage(EXPIRED_TXN));
+      return;
+    }
     res.status(401).send(
       loginPage({ txn, clientName: pending.clientName }, "Invalid email or password. Please try again.")
     );

@@ -203,6 +203,34 @@ describe("consent → login flow", () => {
     expect(token.body.scope).toBe("seller:read");
     expect((await getAccessTokenData(token.body.access_token))?.scope).toBe("seller:read");
   });
+
+  it("never fetches a CIMD client_id that points at an internal address", async () => {
+    const get = vi.spyOn(axios, "get").mockResolvedValue({ status: 200, data: {} });
+    const app = buildApp();
+    for (const clientId of ["https://127.0.0.1/meta.json", "https://169.254.169.254/latest/meta-data/"]) {
+      const res = await request(app).get(authorizeQuery(clientId));
+      expect(res.status).toBe(400);
+    }
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("drops the txn after five wrong passwords, so one txn cannot be used to guess more", async () => {
+    const post = vi.spyOn(axios, "post").mockRejectedValue(new Error("401"));
+    const app = buildApp();
+    const consent = await request(app).get(authorizeQuery(await registerClient(app)));
+    const txn = txnOf(consent.text);
+    await request(app).post("/oauth/consent").type("form").send({ txn, decision: "allow" });
+
+    for (let i = 0; i < 5; i++) {
+      await request(app).post("/authorize").type("form").send({ txn, email: "s@example.com", password: `guess${i}` });
+    }
+    post.mockResolvedValue({ data: { token: "seller.jwt" } });
+    const sixth = await request(app).post("/authorize").type("form").send({ txn, email: "s@example.com", password: "right" });
+
+    expect(sixth.status).toBe(400);
+    expect(strip(sixth.text)).toContain("expired or was already used");
+    expect(post).toHaveBeenCalledTimes(5);
+  });
 });
 
 describe("POST /oauth/revoke", () => {

@@ -7,25 +7,18 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { createMcpServer } from "@/mcp/index";
 import { connectionsBySessionId, expiredSellerTokenSessions } from "@/mcp/connections";
 import { oauthRouter } from "@/oauth/router";
-import { getAccessTokenData, revokeAccessToken } from "@/oauth/store";
+import { type AccessTokenData, getAccessTokenData, revokeAccessToken } from "@/oauth/store";
 import { loadKey } from "@/oauth/crypto";
 import { parseScope } from "@/oauth/scopes";
 
-if (process.env.NODE_ENV === "production" && !process.env.OAUTH_ISSUER) {
-  console.error("FATAL: OAUTH_ISSUER environment variable must be set in production");
-  process.exit(1);
-}
-
-// Resolve the token-encryption key now rather than on the first login, so a
-// misconfigured pod dies at boot instead of serving 500s to the first seller.
-try {
-  loadKey();
-} catch (err) {
-  console.error(`FATAL: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-
 const PORT = parseInt(process.env.APP_PORT ?? "3000", 10);
+
+// Every OAuth endpoint is served under /oauth/* and under a bare alias (see
+// router.ts); the limiter must cover both spellings or the alias is a bypass.
+const OAUTH_LIMITED_PATHS = ["authorize", "token", "register", "revoke", "consent"].flatMap((p) => [
+  `/oauth/${p}`,
+  `/${p}`,
+]);
 
 function extractBearer(req: Request): string | null {
   const auth = req.headers.authorization;
@@ -44,17 +37,28 @@ function sendUnauthorized(res: Response): void {
     .json({ error: "unauthorized", error_description: "Valid Bearer token required" });
 }
 
-const authRateLimiter = rateLimit({
-  windowMs: 60_000,
-  max: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "too_many_requests", error_description: "Rate limit exceeded, try again later" },
-  validate: { xForwardedForHeader: false },
-});
+function sendSessionNotFound(res: Response): void {
+  res.status(404).json({ success: false, message: "Session not found or expired" });
+}
 
-async function startHttpServer(): Promise<void> {
+/**
+ * What a session is bound to: the seller's grant, which survives refresh-token
+ * rotation. Tokens minted before grants existed bind to the token itself.
+ */
+const grantKey = (token: string, data: AccessTokenData): string => data.grantId ?? `legacy:${token}`;
+
+export function createHttpApp(): express.Express {
   const app = express();
+
+  // One limiter per app so counts never leak between instances (or tests).
+  const authRateLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "too_many_requests", error_description: "Rate limit exceeded, try again later" },
+    validate: { xForwardedForHeader: false },
+  });
 
   app.set("trust proxy", 1); // trust first proxy (ngrok, nginx, etc.)
   app.use(helmet({ contentSecurityPolicy: false }));
@@ -81,12 +85,39 @@ async function startHttpServer(): Promise<void> {
     delete connectionsBySessionId[sessionId];
   }
 
-  // Apply rate limiting to auth endpoints
-  app.use("/oauth/authorize", authRateLimiter);
-  app.use("/oauth/token", authRateLimiter);
-  app.use("/oauth/register", authRateLimiter);
-  app.use("/oauth/revoke", authRateLimiter);
-  app.use("/oauth/consent", authRateLimiter);
+  /**
+   * Resolve the session a request names, but only for the grant that opened
+   * it. Any other valid token gets the same 404 as an unknown session id, so
+   * a guessed or leaked session id is worthless without the owner's token.
+   * On success the session follows the presented token (rotation) and takes
+   * its scopes, rather than keeping whatever it was created with.
+   */
+  function ownedTransport(
+    sessionId: string,
+    token: string,
+    tokenData: AccessTokenData
+  ): StreamableHTTPServerTransport | undefined {
+    const transport = transports.get(sessionId);
+    const conn = connectionsBySessionId[sessionId];
+    if (!transport || !conn || conn.grantId !== grantKey(token, tokenData)) return undefined;
+    conn.accessToken = token;
+    conn.sellerToken = tokenData.shiprocketToken;
+    conn.scopes = new Set(parseScope(tokenData.scope).scopes);
+    return transport;
+  }
+
+  /** Bearer → token record, or a 401 already sent. */
+  async function authenticate(req: Request, res: Response) {
+    const token = extractBearer(req);
+    const tokenData = token ? await getAccessTokenData(token) : undefined;
+    if (!token || !tokenData) {
+      sendUnauthorized(res);
+      return undefined;
+    }
+    return { token, tokenData };
+  }
+
+  app.use(OAUTH_LIMITED_PATHS, authRateLimiter);
 
   app.use(oauthRouter);
 
@@ -95,20 +126,15 @@ async function startHttpServer(): Promise<void> {
   });
 
   app.post("/mcp", async (req, res) => {
-    const token = extractBearer(req);
-    if (!token) { sendUnauthorized(res); return; }
-
-    const tokenData = await getAccessTokenData(token);
-    if (!tokenData) { sendUnauthorized(res); return; }
+    const auth = await authenticate(req, res);
+    if (!auth) return;
+    const { token, tokenData } = auth;
 
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
 
     if (sessionId) {
-      const transport = transports.get(sessionId);
-      if (!transport) {
-        res.status(404).json({ success: false, message: "Session not found or expired" });
-        return;
-      }
+      const transport = ownedTransport(sessionId, token, tokenData);
+      if (!transport) { sendSessionNotFound(res); return; }
 
       // Shiprocket expired in a previous tool call — revoke MCP tokens now and force full re-auth
       if (expiredSellerTokenSessions.has(sessionId)) {
@@ -118,16 +144,11 @@ async function startHttpServer(): Promise<void> {
         return;
       }
 
-      // Keep session token current — handles rotation and sessions initialised before token was set
-      if (connectionsBySessionId[sessionId]) {
-        connectionsBySessionId[sessionId].accessToken = token;
-      }
-
       await transport.handleRequest(req, res, req.body);
       return;
     }
 
-    // New session — bind this user's Shiprocket token and granted scopes to it
+    // New session — bind this user's grant, Shiprocket token and granted scopes to it
     const { scopes } = parseScope(tokenData.scope);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
@@ -137,7 +158,8 @@ async function startHttpServer(): Promise<void> {
           transport,
           sellerToken: tokenData.shiprocketToken,
           accessToken: token,
-          scopes,
+          grantId: grantKey(token, tokenData),
+          scopes: new Set(scopes),
         };
         transport.onclose = () => cleanupSession(newSessionId);
       },
@@ -155,17 +177,12 @@ async function startHttpServer(): Promise<void> {
       return;
     }
 
-    const token = extractBearer(req);
-    if (!token) { sendUnauthorized(res); return; }
+    const auth = await authenticate(req, res);
+    if (!auth) return;
+    const { token, tokenData } = auth;
 
-    const tokenData = await getAccessTokenData(token);
-    if (!tokenData) { sendUnauthorized(res); return; }
-
-    const transport = transports.get(sessionId);
-    if (!transport) {
-      res.status(404).json({ success: false, message: "Session not found or expired" });
-      return;
-    }
+    const transport = ownedTransport(sessionId, token, tokenData);
+    if (!transport) { sendSessionNotFound(res); return; }
 
     // Same expiry check on the SSE channel
     if (expiredSellerTokenSessions.has(sessionId)) {
@@ -175,21 +192,20 @@ async function startHttpServer(): Promise<void> {
       return;
     }
 
-    if (connectionsBySessionId[sessionId]) {
-      connectionsBySessionId[sessionId].accessToken = token;
-    }
-
     await transport.handleRequest(req, res);
   });
 
+  // Ending a session is as privileged as using it: owner's token only.
   app.delete("/mcp", async (req, res) => {
+    const auth = await authenticate(req, res);
+    if (!auth) return;
+
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     if (sessionId) {
-      const transport = transports.get(sessionId);
-      if (transport) {
-        await transport.close();
-        cleanupSession(sessionId);
-      }
+      const transport = ownedTransport(sessionId, auth.token, auth.tokenData);
+      if (!transport) { sendSessionNotFound(res); return; }
+      await transport.close();
+      cleanupSession(sessionId);
     }
     res.status(200).json({ success: true });
   });
@@ -206,6 +222,26 @@ async function startHttpServer(): Promise<void> {
     console.error(`Request error: ${err.stack}`);
     res.status(500).json({ success: false, message: "Something went wrong" });
   });
+
+  return app;
+}
+
+async function startHttpServer(): Promise<void> {
+  if (process.env.NODE_ENV === "production" && !process.env.OAUTH_ISSUER) {
+    console.error("FATAL: OAUTH_ISSUER environment variable must be set in production");
+    process.exit(1);
+  }
+
+  // Resolve the token-encryption key now rather than on the first login, so a
+  // misconfigured pod dies at boot instead of serving 500s to the first seller.
+  try {
+    loadKey();
+  } catch (err) {
+    console.error(`FATAL: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
+  const app = createHttpApp();
 
   process.on("uncaughtException", (error: Error) => {
     console.error(`Uncaught Exception: ${error.stack}`);
@@ -224,13 +260,17 @@ async function startHttpServer(): Promise<void> {
   });
 }
 
-(async () => {
-  try {
-    await startHttpServer();
-  } catch (err) {
-    if (err instanceof Error) {
-      console.error({ success: false, error: err.message });
+// main.ts loads this module to start the server. Tests import createHttpApp
+// only, so the server is not started under Vitest.
+if (!process.env.VITEST) {
+  (async () => {
+    try {
+      await startHttpServer();
+    } catch (err) {
+      if (err instanceof Error) {
+        console.error({ success: false, error: err.message });
+      }
+      process.exit(1);
     }
-    process.exit(1);
-  }
-})();
+  })();
+}
