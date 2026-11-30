@@ -32,6 +32,8 @@ export interface PendingAuth {
   resource?: string;
   /** Set when the seller clicked Allow; login is refused until then. */
   consented: boolean;
+  /** Wrong-password attempts so far; the txn is dropped at MAX_FAILED_LOGINS. */
+  failedLogins?: number;
 }
 
 interface AuthCode {
@@ -46,6 +48,11 @@ interface AuthCode {
 }
 
 export interface AccessTokenData {
+  /**
+   * One seller sign-in. Stays the same across refresh-token rotation, so an
+   * MCP session can be bound to it rather than to one short-lived token.
+   */
+  grantId?: string;
   clientId: string;
   shiprocketToken: string;
   scope: string;
@@ -57,6 +64,7 @@ export interface AccessTokenData {
 // on the (much shorter-lived) access token record still being in the store.
 interface RefreshTokenData {
   linkedAccessToken: string;
+  grantId?: string;
   clientId: string;
   shiprocketToken: string;
   scope: string;
@@ -78,6 +86,7 @@ const REFRESH_TOKEN_TTL_S = 30 * 24 * 60 * 60; // 30 days
 const ACCESS_TOKEN_TTL_S = 3_600;               // 1 hour
 const AUTH_CODE_TTL_S = 60;                     // 60 seconds
 const PENDING_AUTH_TTL_S = 10 * 60;             // 10 minutes to read the consent page and log in
+const MAX_FAILED_LOGINS = 5;                    // wrong passwords allowed per authorization request
 
 // ─── Encryption boundary (H1) ─────────────────────────────────────────────────
 // Every record that carries a seller token is serialized through these two
@@ -238,6 +247,22 @@ export async function consumePendingAuth(txn: string): Promise<PendingAuth | und
   return raw ? (JSON.parse(raw) as PendingAuth) : undefined;
 }
 
+/**
+ * Count a wrong password against the txn. Returns false (and drops the txn)
+ * once the limit is reached, so the caller must start a new authorization.
+ */
+export async function recordFailedLogin(txn: string): Promise<boolean> {
+  const entry = await getPendingAuth(txn);
+  if (!entry) return false;
+  const failedLogins = (entry.failedLogins ?? 0) + 1;
+  if (failedLogins >= MAX_FAILED_LOGINS) {
+    await deletePendingAuth(txn);
+    return false;
+  }
+  await kv.set(K.pendingAuth(txn), JSON.stringify({ ...entry, failedLogins }), PENDING_AUTH_TTL_S);
+  return true;
+}
+
 export async function deletePendingAuth(txn: string): Promise<void> {
   await kv.del(K.pendingAuth(txn));
 }
@@ -260,14 +285,18 @@ export async function consumeAuthCode(code: string): Promise<AuthCode | undefine
 
 // ─── Access + refresh tokens ──────────────────────────────────────────────────
 
+const newGrantId = (): string => `grant_${crypto.randomBytes(16).toString("hex")}`;
+
 export async function issueTokens(
   data: Omit<AccessTokenData, "expiresAt">
 ): Promise<{ accessToken: string; refreshToken: string }> {
   const accessToken = `mcp_${crypto.randomBytes(24).toString("hex")}`;
   const refreshToken = `mcp_r_${crypto.randomBytes(24).toString("hex")}`;
 
-  const atData: AccessTokenData = { ...data, expiresAt: Date.now() + ACCESS_TOKEN_TTL_S * 1000 };
-  const rtData: RefreshTokenData = { linkedAccessToken: accessToken, ...data };
+  // A fresh sign-in starts a new grant; rotation passes the existing one in.
+  const session = { ...data, grantId: data.grantId ?? newGrantId() };
+  const atData: AccessTokenData = { ...session, expiresAt: Date.now() + ACCESS_TOKEN_TTL_S * 1000 };
+  const rtData: RefreshTokenData = { linkedAccessToken: accessToken, ...session };
 
   await kv.setMany([
     { key: K.accessToken(accessToken), value: serializeRecord(atData), ttlSeconds: ACCESS_TOKEN_TTL_S },
@@ -346,7 +375,9 @@ export async function rotateTokens(
   const rtData = deserializeRecord<RefreshTokenData>(raw);
   if (!rtData) return undefined;
 
-  const { linkedAccessToken: oldAccessToken, ...sessionData } = rtData;
+  const { linkedAccessToken: oldAccessToken, ...stored } = rtData;
+  // Refresh tokens issued before grants existed get one now.
+  const sessionData = { ...stored, grantId: stored.grantId ?? newGrantId() };
 
   // The old access token may already have TTL'd out — deleting a missing key is a no-op.
   await kv.del(K.accessToken(oldAccessToken), K.atToRt(oldAccessToken));

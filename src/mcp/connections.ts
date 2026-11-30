@@ -11,6 +11,11 @@ export const connectionsBySessionId: Record<
     sellerToken: string;
     accessToken?: string; // MCP bearer token — stored so tools can revoke it on SR 401
     /**
+     * The OAuth grant that opened this session (HTTP only). Every request on
+     * the session must present a token of the same grant; see http.ts.
+     */
+    grantId?: string;
+    /**
      * Scopes the seller granted on the consent page. Tools check this before
      * any upstream call. Absent means "nothing granted" — never "everything".
      */
