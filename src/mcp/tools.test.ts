@@ -64,7 +64,10 @@ describe("scope enforcement", () => {
 
   it("rejects a hidden write tool at the protocol level before any upstream call", async () => {
     const client = await connect(["seller:read"]);
-    await expect(client.callTool({ name: "order_cancel", arguments: { order_id: 1 } })).rejects.toThrow(/disabled/);
+    // Newer SDKs report the refusal as an error result instead of throwing.
+    const result = await client.callTool({ name: "order_cancel", arguments: { order_id: 1 } });
+    expect(result.isError).toBe(true);
+    expect((result.content as Array<{ text: string }>)[0].text).toMatch(/disabled/);
     expect(axios.post).not.toHaveBeenCalled();
   });
 
