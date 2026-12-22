@@ -1,4 +1,6 @@
 import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+
+type ToolUpdate = Parameters<RegisteredTool["update"]>[0];
 import { z as zod } from "zod";
 import axios from "axios";
 import { connectionsBySessionId, globalSessionId, expiredSellerTokenSessions } from "./connections";
@@ -71,13 +73,17 @@ export const initializeTools = (server: McpServer, scopes: Iterable<Scope>) => {
   const guard = (required: Scope, tool: RegisteredTool): void => {
     if (!granted.has(required)) tool.disable();
 
-    const original = tool.callback as (...cbArgs: unknown[]) => unknown;
-    tool.callback = ((...cbArgs: unknown[]) => {
-      // The SDK passes the request context last, whatever the arg shape.
-      const extra = cbArgs[cbArgs.length - 1] as { sessionId?: string };
-      const denied = requireScope(extra.sessionId ?? globalSessionId, required);
-      return denied ?? original(...cbArgs);
-    }) as RegisteredTool["callback"];
+    // Wrap through update(): newer SDKs run tool.handler, so assigning
+    // tool.callback directly would silently skip this check.
+    const original = tool.handler as (...cbArgs: unknown[]) => unknown;
+    tool.update({
+      callback: ((...cbArgs: unknown[]) => {
+        // The SDK passes the request context last, whatever the arg shape.
+        const extra = cbArgs[cbArgs.length - 1] as { sessionId?: string };
+        const denied = requireScope(extra.sessionId ?? globalSessionId, required);
+        return denied ?? original(...cbArgs);
+      }) as unknown as ToolUpdate["callback"],
+    });
   };
 
   guard("seller:read", server.tool(
@@ -256,16 +262,14 @@ export const initializeTools = (server: McpServer, scopes: Iterable<Scope>) => {
         `,
     {
       status: zod
-        .string(
-          zod.enum([
-            "CANCELLED",
-            "NEW",
-            "READY_TO_SHIP",
-            "IN_TRANSIT",
-            "DELIVERED",
-            "RTO",
-          ])
-        )
+        .enum([
+          "CANCELLED",
+          "NEW",
+          "READY_TO_SHIP",
+          "IN_TRANSIT",
+          "DELIVERED",
+          "RTO",
+        ])
         .optional(),
     },
     { title: "List Orders", readOnlyHint: true, destructiveHint: false },
@@ -412,7 +416,7 @@ export const initializeTools = (server: McpServer, scopes: Iterable<Scope>) => {
       pickup_postcode: zod.string(),
       delivery_postcode: zod.string(),
       weight_in_kg: zod.number(),
-      cod_or_prepaid: zod.string(zod.enum(["COD", "PREPAID"])),
+      cod_or_prepaid: zod.enum(["COD", "PREPAID"]),
     },
     { title: "Shipping Rate Calculator", readOnlyHint: true, destructiveHint: false },
     async (
@@ -791,7 +795,7 @@ export const initializeTools = (server: McpServer, scopes: Iterable<Scope>) => {
       breadth: zod.number(),
       height: zod.number(),
       weight: zod.number(),
-      mode_of_payment: zod.string(zod.enum(["COD", "PREPAID"])),
+      mode_of_payment: zod.enum(["COD", "PREPAID"]),
       order_items: zod.array(
         zod.object({
           name: zod.string(),
