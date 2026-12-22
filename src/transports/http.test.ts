@@ -1,5 +1,5 @@
 import request from "supertest";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHttpApp } from "./http";
 import { issueTokens, rotateTokens } from "@/oauth/store";
 import { connectionsBySessionId } from "@/mcp/connections";
@@ -114,5 +114,67 @@ describe("MCP session ownership", () => {
       .set("mcp-session-id", sessionId);
     expect(own.status).toBe(200);
     expect(connectionsBySessionId[sessionId]).toBeUndefined();
+  });
+});
+
+describe("CORS origin allow-list", () => {
+  const LISTED = "https://app.example.com";
+  const ALLOW_ORIGIN = "access-control-allow-origin";
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  const appAllowing = (origins: string) => {
+    vi.stubEnv("CORS_ALLOWED_ORIGINS", origins);
+    return createHttpApp();
+  };
+
+  it("echoes a listed origin, never a wildcard or credentials", async () => {
+    const app = appAllowing(`https://other.example.com, ${LISTED}`);
+    const res = await request(app).get("/health-check").set("Origin", LISTED);
+    expect(res.headers[ALLOW_ORIGIN]).toBe(LISTED);
+    expect(res.headers["access-control-expose-headers"]).toContain("mcp-session-id");
+    expect(res.headers["access-control-allow-credentials"]).toBeUndefined();
+    expect(res.headers.vary).toContain("Origin");
+  });
+
+  it.each([
+    "https://evil.example",
+    "https://app.example.com.evil.example",
+    "http://app.example.com",
+    "https://app.example.com:8443",
+    "null",
+  ])("sends no CORS headers to unlisted origin %s", async (origin) => {
+    const res = await request(appAllowing(LISTED)).get("/health-check").set("Origin", origin);
+    expect(res.status).toBe(200);
+    expect(res.headers[ALLOW_ORIGIN]).toBeUndefined();
+    expect(res.headers.vary).toContain("Origin");
+  });
+
+  it.each(["", "*"])("allows no origin when the list is %j", async (origins) => {
+    const res = await request(appAllowing(origins)).get("/health-check").set("Origin", LISTED);
+    expect(res.headers[ALLOW_ORIGIN]).toBeUndefined();
+  });
+
+  it("serves clients that send no Origin", async () => {
+    const res = await request(appAllowing(LISTED)).get("/health-check");
+    expect(res.status).toBe(200);
+    expect(res.headers[ALLOW_ORIGIN]).toBeUndefined();
+  });
+
+  it("answers preflight with permissions only for a listed origin", async () => {
+    const app = appAllowing(LISTED);
+    const preflight = (origin: string) =>
+      request(app).options("/mcp").set("Origin", origin).set("Access-Control-Request-Method", "POST");
+
+    const listed = await preflight(LISTED);
+    expect(listed.status).toBe(204);
+    expect(listed.headers[ALLOW_ORIGIN]).toBe(LISTED);
+    expect(listed.headers["access-control-allow-methods"]).toContain("POST");
+    expect(listed.headers["access-control-allow-headers"]).toContain("Authorization");
+
+    const unlisted = await preflight("https://evil.example");
+    expect(unlisted.status).toBe(204);
+    expect(unlisted.headers[ALLOW_ORIGIN]).toBeUndefined();
+    expect(unlisted.headers["access-control-allow-methods"]).toBeUndefined();
   });
 });
