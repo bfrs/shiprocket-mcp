@@ -20,6 +20,12 @@ const OAUTH_LIMITED_PATHS = ["authorize", "token", "register", "revoke", "consen
   `/${p}`,
 ]);
 
+/** Browser origins allowed to call this server cross-origin. None unless configured. */
+function corsAllowedOrigins(): Set<string> {
+  const origins = (process.env.CORS_ALLOWED_ORIGINS ?? "").split(",").map((o) => o.trim());
+  return new Set(origins.filter(Boolean));
+}
+
 function extractBearer(req: Request): string | null {
   const auth = req.headers.authorization;
   if (!auth?.startsWith("Bearer ")) return null;
@@ -65,11 +71,18 @@ export function createHttpApp(): express.Express {
   app.use(express.json());
   app.use(express.urlencoded({ extended: false }));
 
+  // Exact match only, so a "*" entry allows nothing. Without these headers the
+  // browser blocks the caller; non-browser clients are unaffected.
+  const allowedOrigins = corsAllowedOrigins();
   app.use((req, res, next) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, mcp-session-id, mcp-protocol-version, Authorization");
-    res.setHeader("Access-Control-Expose-Headers", "mcp-session-id, WWW-Authenticate");
+    res.vary("Origin");
+    const { origin } = req.headers;
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, mcp-session-id, mcp-protocol-version, Authorization");
+      res.setHeader("Access-Control-Expose-Headers", "mcp-session-id, WWW-Authenticate");
+    }
     if (req.method === "OPTIONS") {
       res.status(204).send();
       return;

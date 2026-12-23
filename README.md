@@ -87,6 +87,7 @@ npm run build && npm run start:http
 |---|---|---|
 | `OAUTH_ISSUER` | production | Public base URL, e.g. `https://mcp.example.com` |
 | `TOKEN_ENC_KEY` | production | Base64 32-byte key; seller tokens are AES-256-GCM encrypted in Redis. Generate with `openssl rand -base64 32`. Rotating it invalidates every stored token (sellers re-login). |
+| `CORS_ALLOWED_ORIGINS` | no | Comma-separated browser origins allowed to call the server cross-origin, e.g. `https://app.example.com`. Exact match, no trailing slash, no wildcard. Empty (default) allows none; non-browser clients are unaffected. With Docker Compose, also add it under `environment` in `docker-compose.yml`. |
 | `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` / `REDIS_TLS` | production | Token store. Without `REDIS_HOST` an in-memory store is used (development only). |
 
 Endpoints: `/.well-known/oauth-authorization-server`, `/oauth/register` (DCR),
